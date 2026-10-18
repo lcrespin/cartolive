@@ -74,6 +74,17 @@ export function franceZoneReady(): boolean {
   return ready
 }
 
+/** Cheap bbox test around the zone, padded by marginDeg on every side. */
+export function nearFranceZone(lon: number, lat: number, marginDeg: number): boolean {
+  if (!ready) return false
+  return (
+    lon >= bounds.minLon - marginDeg &&
+    lon <= bounds.maxLon + marginDeg &&
+    lat >= bounds.minLat - marginDeg &&
+    lat <= bounds.maxLat + marginDeg
+  )
+}
+
 export function inFranceZone(lon: number, lat: number): boolean {
   if (!ready || parts.length === 0) return false
   if (!Number.isFinite(lon) || !Number.isFinite(lat)) return false

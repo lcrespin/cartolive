@@ -88,4 +88,22 @@ export async function propagateAllAsync(
   return out
 }
 
+/** Returns the satrecs whose position at `at` passes `keep`, yielding between chunks. */
+export async function selectSatrecsAsync(
+  items: CachedSatrec[],
+  at: Date,
+  keep: (lon: number, lat: number) => boolean,
+  chunk = 400,
+): Promise<CachedSatrec[]> {
+  const gmst = satellite.gstime(at)
+  const out: CachedSatrec[] = []
+  for (let i = 0; i < items.length; i++) {
+    if (propagateOne(items[i], gmst, at, keep)) out.push(items[i])
+    if (i > 0 && i % chunk === 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    }
+  }
+  return out
+}
+
 export type { CachedSatrec }

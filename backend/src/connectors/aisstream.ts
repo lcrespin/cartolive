@@ -14,6 +14,7 @@ interface AisEnvelope {
     ShipName?: string
     Latitude?: number
     Longitude?: number
+    time_utc?: string
   }
   Message?: {
     PositionReport?: {
@@ -25,6 +26,18 @@ interface AisEnvelope {
       TrueHeading?: number
     }
   }
+}
+
+/** AIS sentinels: heading 511, course 360 and speed 102.3 kn mean "not available". */
+function validAngle(v: number | undefined, sentinel: number): number | undefined {
+  return v != null && v >= 0 && v < sentinel ? v : undefined
+}
+
+function parseAisTime(raw: string | undefined): string | undefined {
+  const m = raw?.match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})/)
+  if (!m) return undefined
+  const ms = Date.parse(`${m[1]}T${m[2]}Z`)
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : undefined
 }
 
 function startSocket(apiKey: string): void {
@@ -59,15 +72,20 @@ function startSocket(apiKey: string): void {
       if (lat == null || lon == null || !mmsi) return
 
       const name = (meta?.ShipName ?? '').trim()
+      const course = validAngle(report?.Cog, 360)
+      const sog = report?.Sog != null && report.Sog < 102.2 ? report.Sog : undefined
+      const now = new Date().toISOString()
       const vehicle: Vehicle = {
         id: mmsi,
         type: 'boat',
         label: name || `MMSI ${mmsi}`,
         lon,
         lat,
-        heading: report?.TrueHeading ?? report?.Cog,
-        speedKmh: report?.Sog != null ? report.Sog * 1.852 : undefined,
-        updatedAt: new Date().toISOString(),
+        heading: validAngle(report?.TrueHeading, 360) ?? course,
+        courseDeg: course,
+        speedKmh: sog != null ? sog * 1.852 : undefined,
+        positionAt: parseAisTime(meta?.time_utc) ?? now,
+        updatedAt: now,
       }
       hub.upsertMany([vehicle])
       hub.setFeedHealth('aisstream', {

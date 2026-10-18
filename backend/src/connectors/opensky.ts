@@ -50,6 +50,7 @@ function mapStates(states: unknown[][]): Vehicle[] {
     const baroAlt = s[7] as number | null
     const geoAlt = s[13] as number | null
     const origin = s[2] as string | null
+    const timePosition = (s[3] as number | null) ?? (s[4] as number | null)
     if (lon == null || lat == null || !icao24) continue
     if (onGround) continue
     out.push({
@@ -62,6 +63,7 @@ function mapStates(states: unknown[][]): Vehicle[] {
       from: origin ?? undefined,
       speedKmh: velocity != null ? velocity * 3.6 : undefined,
       altitudeM: geoAlt ?? baroAlt ?? undefined,
+      positionAt: timePosition != null ? new Date(timePosition * 1000).toISOString() : undefined,
       updatedAt: now,
     })
   }

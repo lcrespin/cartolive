@@ -9,6 +9,8 @@ export interface Vehicle {
   lon: number
   lat: number
   heading?: number
+  /** Course over ground (deg), used to extrapolate boats between AIS fixes */
+  courseDeg?: number
   from?: string
   to?: string
   distanceKm?: number
@@ -18,6 +20,8 @@ export interface Vehicle {
   altitudeM?: number
   /** Interpolate between stops when GTFS-RT has no live GPS */
   motion?: VehicleMotionLeg
+  /** When the position was measured at the source (falls back to updatedAt) */
+  positionAt?: string
   updatedAt: string
 }
 

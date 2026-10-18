@@ -4,15 +4,11 @@ import 'maplibre-gl/dist/maplibre-gl.css'
 import { connectVehiclesWs, fetchCo2Factors, fetchRoadTraffic, fetchTleGroup } from './api'
 import { applyVehicleColorTokens } from './colors'
 import { co2PerHourKg, co2TripPerPassengerKg, co2ViewportIntensity } from './co2'
-import { initFranceZone, inFranceZone } from './franceZone'
-import { buildSatrecs, propagateAllAsync, type CachedSatrec } from './satellites'
+import { initFranceZone, inFranceZone, nearFranceZone } from './franceZone'
+import { buildSatrecs, propagateAllAsync, selectSatrecsAsync, type CachedSatrec } from './satellites'
 import { registerVehicleIcons, SATELLITE_ICON_IMAGE, VEHICLE_ICON_IMAGE } from './vehicleIcons'
-import {
-  trainDisplayState,
-  trainInFrance,
-  trainPopupSpeedKmh,
-  trainsNeedMotionAnimation,
-} from './trainMotion'
+import { trainDisplayState, trainInFrance, trainPopupSpeedKmh } from './trainMotion'
+import { CoastTracker, frameIntervalMs, GlideTracker, type LivePoint } from './motion'
 import {
   ALL_TYPES,
   LAYER_COLORS,
@@ -126,9 +122,10 @@ const map = new maplibregl.Map({
   center: [2.5, 46.8],
   zoom: 5.4,
   attributionControl: false,
+  // Moving symbols are re-matched by position; fast ones fail and would restart the fade every frame
+  fadeDuration: 0,
 })
 
-let vehicles: Vehicle[] = []
 let satellites: Satellite[] = []
 let satrecs: CachedSatrec[] = []
 let factors: Co2Factors = {
@@ -151,85 +148,143 @@ let statsRaf = 0
 let statsDebounceTimer: ReturnType<typeof setTimeout> | undefined
 let satTickTimer: ReturnType<typeof setInterval> | undefined
 let satTickGen = 0
+let satCandidates: CachedSatrec[] = []
+let satSweepAt = 0
+let satSweepRunning = false
+const SAT_TICK_MS = 1000
+const SAT_LEAD_MS = 2 * SAT_TICK_MS
+const SAT_SWEEP_MS = 30_000
+/** LEO ground tracks cover < 0.1°/s, so 6° outlasts a sweep interval with room to spare. */
+const SAT_SWEEP_MARGIN_DEG = 6
 let vehicleRefreshRaf = 0
 let viewportRefreshTimer: ReturnType<typeof setTimeout> | undefined
-let trainAnimRaf = 0
-let lastTrainFrameMs = 0
-const TRAIN_FRAME_MS = 1000 / 30
+let motionRaf = 0
+const lastLayerFrameMs = new Map<VehicleType | 'satellite', number>()
 
-function inPaddedView(lon: number, lat: number): boolean {
-  if (!layersReady) return true
+const emptyByType = (): Record<VehicleType, Vehicle[]> => ({ plane: [], train: [], boat: [], bus: [], metro: [] })
+let vehiclesByType = emptyByType()
+let vehicleIndex = new Map<string, Vehicle>()
+
+/** Typical cruising speed (m/s) used to throttle redraws when objects move < 1 px. */
+const TYPICAL_MPS: Record<VehicleType | 'satellite', number> = {
+  plane: 220,
+  train: 40,
+  boat: 6,
+  bus: 7,
+  metro: 10,
+  satellite: 7500,
+}
+
+const glideTrackers: Record<'plane' | 'train' | 'bus' | 'metro', GlideTracker> = {
+  plane: new GlideTracker({ maxGapMs: 90_000, maxKmh: 1500 }),
+  train: new GlideTracker({ maxGapMs: 180_000, maxKmh: 400 }),
+  bus: new GlideTracker({ maxGapMs: 180_000, maxKmh: 200 }),
+  metro: new GlideTracker({ maxGapMs: 180_000, maxKmh: 200 }),
+}
+const boatTracker = new CoastTracker()
+const satTracker = new GlideTracker({ maxGapMs: 10_000, maxKmh: Infinity })
+
+interface ViewBox {
+  minLon: number
+  maxLon: number
+  minLat: number
+  maxLat: number
+}
+
+function paddedView(): ViewBox | null {
+  if (!layersReady) return null
   const bounds = map.getBounds()
   const sw = bounds.getSouthWest()
   const ne = bounds.getNorthEast()
   const padLat = (ne.lat - sw.lat) * 0.12 + 0.05
   const padLon = (ne.lng - sw.lng) * 0.12 + 0.05
-  return (
-    lon >= sw.lng - padLon &&
-    lon <= ne.lng + padLon &&
-    lat >= sw.lat - padLat &&
-    lat <= ne.lat + padLat
-  )
+  return { minLon: sw.lng - padLon, maxLon: ne.lng + padLon, minLat: sw.lat - padLat, maxLat: ne.lat + padLat }
 }
 
-function vehicleMapPoint(v: Vehicle): { lon: number; lat: number; heading: number } {
-  if (v.type === 'train') return trainDisplayState(v, Date.now())
-  return { lon: v.lon, lat: v.lat, heading: v.heading ?? 0 }
+function inView(view: ViewBox | null, lon: number, lat: number): boolean {
+  if (!view) return true
+  return lon >= view.minLon && lon <= view.maxLon && lat >= view.minLat && lat <= view.maxLat
 }
 
-function trainVisibleInViewport(v: Vehicle): boolean {
-  const pt = trainDisplayState(v, Date.now())
-  if (inPaddedView(pt.lon, pt.lat)) return true
-  if (!v.motion) return inPaddedView(v.lon, v.lat)
-  if (inPaddedView(v.motion.fromLon, v.motion.fromLat)) return true
-  if (inPaddedView(v.motion.toLon, v.motion.toLat)) return true
-  const midLon = (v.motion.fromLon + v.motion.toLon) / 2
-  const midLat = (v.motion.fromLat + v.motion.toLat) / 2
-  return inPaddedView(midLon, midLat)
+function sampleMs(v: Vehicle): number {
+  return Date.parse(v.positionAt ?? v.updatedAt)
 }
 
-function vehicleInViewport(v: Vehicle, type: VehicleType): boolean {
-  if (type === 'train') return trainVisibleInViewport(v)
-  return inPaddedView(v.lon, v.lat)
-}
-
-function vehicleInFrance(v: Vehicle, type: VehicleType): boolean {
-  if (type === 'train') return trainInFrance(v, inFranceZone)
-  return inFranceZone(v.lon, v.lat)
-}
-
-function geojsonFor(type: VehicleType): GeoJSON.FeatureCollection {
-  return {
-    type: 'FeatureCollection',
-    features: vehicles
-      .filter((v) => {
-        if (v.type !== type || !vehicleInFrance(v, type)) return false
-        return vehicleInViewport(v, type)
-      })
-      .map((v) => {
-        const pt = vehicleMapPoint(v)
-        return {
-          type: 'Feature',
-          geometry: { type: 'Point', coordinates: [pt.lon, pt.lat] },
-          properties: {
-            id: v.id,
-            type: v.type,
-            heading: pt.heading,
-            sortKey: vehicleSortKey(v),
-          },
-        }
-      }),
+function ingestVehicles(next: Vehicle[]): void {
+  const nowMs = Date.now()
+  const byType = emptyByType()
+  const index = new Map<string, Vehicle>()
+  for (const v of next) {
+    const inFrance = v.type === 'train' ? trainInFrance(v, inFranceZone) : inFranceZone(v.lon, v.lat)
+    if (!inFrance) continue
+    byType[v.type].push(v)
+    index.set(`${v.type}:${v.id}`, v)
+    const t = sampleMs(v)
+    if (!Number.isFinite(t)) continue
+    if (v.type === 'boat') {
+      boatTracker.ingest(
+        v.id,
+        { lon: v.lon, lat: v.lat, fixMs: t, kmh: v.speedKmh, courseDeg: v.courseDeg, heading: v.heading },
+        nowMs,
+      )
+    } else if (!(v.type === 'train' && v.motion)) {
+      glideTrackers[v.type].ingest(v.id, v.lon, v.lat, t, nowMs, v.heading)
+    }
   }
+  for (const type of ALL_TYPES) {
+    const ids = new Set(byType[type].map((v) => v.id))
+    if (type === 'boat') boatTracker.retain(ids)
+    else glideTrackers[type].retain(ids)
+  }
+  vehiclesByType = byType
+  vehicleIndex = index
 }
 
-function satGeojson(): GeoJSON.FeatureCollection {
+function vehicleMapPoint(v: Vehicle, nowMs = Date.now()): LivePoint {
+  if (v.type === 'train' && v.motion) return trainDisplayState(v, nowMs)
+  const live = v.type === 'boat' ? boatTracker.at(v.id, nowMs) : glideTrackers[v.type].at(v.id, nowMs)
+  return live ?? { lon: v.lon, lat: v.lat, heading: v.heading ?? 0 }
+}
+
+function trainLegInView(v: Vehicle, view: ViewBox | null): boolean {
+  if (!v.motion) return false
+  if (inView(view, v.motion.fromLon, v.motion.fromLat)) return true
+  if (inView(view, v.motion.toLon, v.motion.toLat)) return true
+  return inView(view, (v.motion.fromLon + v.motion.toLon) / 2, (v.motion.fromLat + v.motion.toLat) / 2)
+}
+
+function geojsonFor(type: VehicleType, nowMs = Date.now(), view = paddedView()): GeoJSON.FeatureCollection {
+  const features: GeoJSON.Feature[] = []
+  for (const v of vehiclesByType[type]) {
+    const pt = vehicleMapPoint(v, nowMs)
+    if (!inView(view, pt.lon, pt.lat) && !(type === 'train' && trainLegInView(v, view))) continue
+    features.push({
+      type: 'Feature',
+      geometry: { type: 'Point', coordinates: [pt.lon, pt.lat] },
+      properties: {
+        id: v.id,
+        type: v.type,
+        heading: pt.heading,
+        sortKey: vehicleSortKey(v),
+      },
+    })
+  }
+  return { type: 'FeatureCollection', features }
+}
+
+function satMapPoint(s: Satellite, nowMs = Date.now()): { lon: number; lat: number } {
+  return satTracker.at(s.id, nowMs) ?? s
+}
+
+function satGeojson(nowMs = Date.now(), view = paddedView()): GeoJSON.FeatureCollection {
   return {
     type: 'FeatureCollection',
     features: satellites
-      .filter((s) => inPaddedView(s.lon, s.lat))
-      .map((s) => ({
+      .map((s) => ({ s, pt: satMapPoint(s, nowMs) }))
+      .filter(({ pt }) => inView(view, pt.lon, pt.lat))
+      .map(({ s, pt }) => ({
         type: 'Feature',
-        geometry: { type: 'Point', coordinates: [s.lon, s.lat] },
+        geometry: { type: 'Point', coordinates: [pt.lon, pt.lat] },
         properties: {
         id: s.id,
         name: s.name,
@@ -375,9 +430,9 @@ function setLayerVisibility(type: VehicleType, visible: boolean): void {
   if (usesDenseDotLayer(type) && map.getLayer(`${type}-dot`)) {
     map.setLayoutProperty(`${type}-dot`, 'visibility', v)
   }
-  if (type === 'train') {
-    if (visible) scheduleTrainMotionLoop()
-    else stopTrainMotionLoop()
+  if (visible) {
+    lastLayerFrameMs.delete(type)
+    scheduleMotionLoop()
   }
 }
 
@@ -393,19 +448,15 @@ function setRoadVisibility(visible: boolean): void {
   if (map.getLayer('road-lines')) map.setLayoutProperty('road-lines', 'visibility', v)
 }
 
-function refreshSources(skipAnimatedTrains = false): void {
-  if (!layersReady) return
-  for (const type of LAYER_STACK_ORDER) {
-    if (skipAnimatedTrains && type === 'train' && trainsNeedMotionAnimation(vehicles)) continue
-    const src = map.getSource(type) as maplibregl.GeoJSONSource | undefined
-    src?.setData(geojsonFor(type))
-  }
+/** Forces every layer to redraw on the next animation frame. */
+function refreshAllLayers(): void {
+  lastLayerFrameMs.clear()
+  scheduleMotionLoop()
 }
 
 function refreshSatellites(): void {
-  if (!layersReady) return
-  const src = map.getSource('satellite') as maplibregl.GeoJSONSource | undefined
-  src?.setData(satGeojson())
+  lastLayerFrameMs.delete('satellite')
+  scheduleMotionLoop()
 }
 
 function scheduleStats(): void {
@@ -428,42 +479,88 @@ function scheduleVehicleLayerRefresh(): void {
   if (vehicleRefreshRaf) return
   vehicleRefreshRaf = requestAnimationFrame(() => {
     vehicleRefreshRaf = 0
-    const animatingTrains = trainsNeedMotionAnimation(vehicles)
-    refreshSources(animatingTrains)
-    if (animatingTrains) refreshTrainSource()
+    refreshAllLayers()
     scheduleStats()
-    scheduleTrainMotionLoop()
   })
 }
 
-function refreshTrainSource(): void {
+function hasAnimatedContent(): boolean {
+  if (!layersReady) return false
+  if (satellitesOn && satellites.length > 0) return true
+  return ALL_TYPES.some((t) => activeLayers.has(t) && vehiclesByType[t].length > 0)
+}
+
+function scheduleMotionLoop(): void {
+  if (motionRaf || !layersReady) return
+  motionRaf = requestAnimationFrame(motionFrame)
+}
+
+/**
+ * Single render loop for every moving layer. Each layer is redrawn only as
+ * often as its objects visibly move at the current zoom, and only in view.
+ */
+function motionFrame(frameMs: number): void {
+  motionRaf = 0
   if (!layersReady) return
-  const src = map.getSource('train') as maplibregl.GeoJSONSource | undefined
-  src?.setData(geojsonFor('train'))
-}
+  const nowMs = Date.now()
+  const zoom = map.getZoom()
+  const lat = map.getCenter().lat
+  let view: ViewBox | null | undefined
 
-function scheduleTrainMotionLoop(): void {
-  if (trainAnimRaf) return
-  if (!trainsNeedMotionAnimation(vehicles) || !layersReady || !activeLayers.has('train')) return
-
-  const frame = (now: number) => {
-    if (!trainsNeedMotionAnimation(vehicles) || !layersReady || !activeLayers.has('train')) {
-      trainAnimRaf = 0
-      return
-    }
-    if (now - lastTrainFrameMs >= TRAIN_FRAME_MS) {
-      lastTrainFrameMs = now
-      refreshTrainSource()
-    }
-    trainAnimRaf = requestAnimationFrame(frame)
+  for (const type of LAYER_STACK_ORDER) {
+    const last = lastLayerFrameMs.get(type)
+    const visible = activeLayers.has(type)
+    if (last !== undefined && (!visible || vehiclesByType[type].length === 0)) continue
+    if (last !== undefined && frameMs - last < frameIntervalMs(TYPICAL_MPS[type], zoom, lat)) continue
+    view ??= paddedView()
+    const src = map.getSource(type) as maplibregl.GeoJSONSource | undefined
+    src?.setData(geojsonFor(type, nowMs, view))
+    lastLayerFrameMs.set(type, frameMs)
   }
-  trainAnimRaf = requestAnimationFrame(frame)
+
+  const lastSat = lastLayerFrameMs.get('satellite')
+  const satDue =
+    lastSat === undefined ||
+    (satellitesOn &&
+      satellites.length > 0 &&
+      frameMs - lastSat >= frameIntervalMs(TYPICAL_MPS.satellite, zoom, lat))
+  if (satDue) {
+    view ??= paddedView()
+    const src = map.getSource('satellite') as maplibregl.GeoJSONSource | undefined
+    src?.setData(satGeojson(nowMs, view))
+    lastLayerFrameMs.set('satellite', frameMs)
+  }
+
+  followPopup(nowMs)
+  if (hasAnimatedContent()) scheduleMotionLoop()
 }
 
-function stopTrainMotionLoop(): void {
-  if (trainAnimRaf) {
-    cancelAnimationFrame(trainAnimRaf)
-    trainAnimRaf = 0
+type PopupTarget = { kind: 'vehicle'; key: string } | { kind: 'satellite'; id: string }
+let popupTarget: PopupTarget | null = null
+
+function openPopup(at: [number, number], html: string, target: PopupTarget | null): void {
+  popup?.remove()
+  const next = new maplibregl.Popup({ offset: 12, closeButton: true }).setLngLat(at).setHTML(html).addTo(map)
+  next.on('close', () => {
+    if (popup === next) popupTarget = null
+  })
+  popup = next
+  popupTarget = target
+}
+
+function followPopup(nowMs: number): void {
+  if (!popup || !popupTarget) return
+  if (popupTarget.kind === 'vehicle') {
+    const v = vehicleIndex.get(popupTarget.key)
+    if (!v) return
+    const pt = vehicleMapPoint(v, nowMs)
+    popup.setLngLat([pt.lon, pt.lat])
+  } else {
+    const id = popupTarget.id
+    const s = satellites.find((sat) => sat.id === id)
+    if (!s) return
+    const pt = satMapPoint(s, nowMs)
+    popup.setLngLat([pt.lon, pt.lat])
   }
 }
 
@@ -471,23 +568,18 @@ function scheduleViewportRefresh(): void {
   if (viewportRefreshTimer !== undefined) clearTimeout(viewportRefreshTimer)
   viewportRefreshTimer = setTimeout(() => {
     viewportRefreshTimer = undefined
-    refreshSources(trainsNeedMotionAnimation(vehicles))
-    if (trainsNeedMotionAnimation(vehicles)) refreshTrainSource()
-    refreshSatellites()
+    refreshAllLayers()
   }, 160)
 }
 
 function bindVehicleMapEvents(type: VehicleType): void {
   const onClick = (e: maplibregl.MapLayerMouseEvent) => {
     const id = e.features?.[0]?.properties?.id as string | undefined
-    const v = vehicles.find((veh) => veh.id === id && veh.type === type)
+    const key = `${type}:${id}`
+    const v = vehicleIndex.get(key)
     if (!v) return
-    popup?.remove()
     const pt = vehicleMapPoint(v)
-    popup = new maplibregl.Popup({ offset: 12, closeButton: true })
-      .setLngLat([pt.lon, pt.lat])
-      .setHTML(buildPopupHTML(v))
-      .addTo(map)
+    openPopup([pt.lon, pt.lat], buildPopupHTML(v), { kind: 'vehicle', key })
   }
   const onEnter = () => {
     map.getCanvas().style.cursor = 'pointer'
@@ -522,8 +614,7 @@ function updateStats(): void {
   let co2Total = 0
   const bounds = layersReady ? map.getBounds() : null
 
-  for (const v of vehicles) {
-    if (!inFranceZone(v.lon, v.lat)) continue
+  for (const v of vehicleIndex.values()) {
     counts[v.type]++
     if (!bounds || !activeLayers.has(v.type)) continue
     if (!bounds.contains([v.lon, v.lat])) continue
@@ -577,20 +668,46 @@ function updateCo2PanelVisual(kgPerHour: number): void {
 
 function resetSatTickInterval(): void {
   if (satTickTimer !== undefined) clearInterval(satTickTimer)
-  const ms = satrecs.length > 2500 ? 2500 : 1000
-  satTickTimer = setInterval(() => void tickSats(), ms)
+  satTickTimer = setInterval(() => void tickSats(), SAT_TICK_MS)
 }
 
+/**
+ * Full catalogue pass, run rarely: keeps only satellites close enough to reach
+ * the zone before the next pass, so ticks propagate a few hundred, not ~20k.
+ */
+async function sweepSatCandidates(): Promise<void> {
+  if (satSweepRunning) return
+  satSweepRunning = true
+  satSweepAt = Date.now()
+  try {
+    const source = satrecs
+    const picked = await selectSatrecsAsync(source, new Date(), (lon, lat) =>
+      nearFranceZone(lon, lat, SAT_SWEEP_MARGIN_DEG),
+    )
+    if (source === satrecs) satCandidates = picked
+  } finally {
+    satSweepRunning = false
+  }
+}
+
+/** Propagates two ticks ahead so the next target is ready before the current glide ends. */
 async function tickSats(): Promise<void> {
   if (!satellitesOn || satrecs.length === 0) {
     satellites = []
+    satCandidates = []
+    satTracker.clear()
     refreshSatellites()
     scheduleStats()
     return
   }
+  if (Date.now() - satSweepAt > SAT_SWEEP_MS) void sweepSatCandidates()
   const gen = ++satTickGen
-  const result = await propagateAllAsync(satrecs, { keep: inFranceZone })
+  const atMs = Date.now() + SAT_LEAD_MS
+  const result = await propagateAllAsync(satCandidates, { at: new Date(atMs), keep: inFranceZone })
   if (gen !== satTickGen) return
+  const nowMs = Date.now()
+  for (const s of result) satTracker.ingest(s.id, s.lon, s.lat, atMs, nowMs)
+  satTracker.retain(new Set(result.map((s) => s.id)))
   satellites = result
   refreshSatellites()
   scheduleStats()
@@ -628,6 +745,8 @@ async function syncSatrecs(): Promise<void> {
     }),
   )
   satrecs = wanted.flatMap((g) => tleCache.get(g) ?? [])
+  satCandidates = []
+  await sweepSatCandidates()
   resetSatTickInterval()
   void tickSats()
 }
@@ -751,11 +870,7 @@ function addRoadMapLayers(): void {
       statusDetail?: string
     }
     if (!p || !e.lngLat) return
-    popup?.remove()
-    popup = new maplibregl.Popup({ offset: 12, closeButton: true })
-      .setLngLat(e.lngLat)
-      .setHTML(buildRoadPopup(p))
-      .addTo(map)
+    openPopup([e.lngLat.lng, e.lngLat.lat], buildRoadPopup(p), null)
   }
   const onRoadEnter = () => {
     map.getCanvas().style.cursor = 'pointer'
@@ -791,8 +906,8 @@ function addSatelliteLayers(): void {
     layout: {
       'icon-image': SATELLITE_ICON_IMAGE,
       'icon-size': ['interpolate', ['linear'], ['zoom'], 5, 0.38, 9, 0.52, 12, 0.64],
-      'icon-allow-overlap': false,
-      'icon-ignore-placement': false,
+      'icon-allow-overlap': true,
+      'icon-ignore-placement': true,
       'symbol-sort-key': ['get', 'sortKey'],
     },
   })
@@ -801,11 +916,8 @@ function addSatelliteLayers(): void {
     if (!p) return
     const s = satellites.find((sat) => sat.id === p.id)
     if (!s) return
-    popup?.remove()
-    popup = new maplibregl.Popup({ offset: 12, closeButton: true })
-      .setLngLat([s.lon, s.lat])
-      .setHTML(buildSatPopup(s))
-      .addTo(map)
+    const pt = satMapPoint(s)
+    openPopup([pt.lon, pt.lat], buildSatPopup(s), { kind: 'satellite', id: s.id })
   })
   map.on('mouseenter', 'satellite-icon', () => {
     map.getCanvas().style.cursor = 'pointer'
@@ -828,12 +940,9 @@ async function initMapLayers(): Promise<void> {
   layersReady = true
   setRoadVisibility(roadOn)
   void franceZoneReady.then(() => {
-    const animatingTrains = trainsNeedMotionAnimation(vehicles)
-    refreshSources(animatingTrains)
-    if (animatingTrains) refreshTrainSource()
+    refreshAllLayers()
     scheduleStats()
     updateSourceNote()
-    scheduleTrainMotionLoop()
     requestAnimationFrame(() => void syncSatrecs())
     if (roadOn) void loadRoads()
   })
@@ -903,9 +1012,11 @@ document.getElementById('zoom-out')?.addEventListener('click', () => map.zoomOut
 updateSourceNote()
 
 connectVehiclesWs((next) => {
-  vehicles = next
   liveDot.classList.remove('off')
-  void franceZoneReady.then(() => scheduleVehicleLayerRefresh())
+  void franceZoneReady.then(() => {
+    ingestVehicles(next)
+    scheduleVehicleLayerRefresh()
+  })
 })
 
 void fetchCo2Factors()

@@ -44,6 +44,7 @@ export function parseVehiclePositions(
       heading: vp.position.bearing ?? undefined,
       speedKmh: vp.position.speed != null ? vp.position.speed * 3.6 : undefined,
       to: vp.trip?.routeId ?? undefined,
+      positionAt: vp.timestamp ? new Date(Number(vp.timestamp) * 1000).toISOString() : undefined,
       updatedAt: now,
     })
   }

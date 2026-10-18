@@ -17,6 +17,7 @@ export interface Vehicle {
   lon: number
   lat: number
   heading?: number
+  courseDeg?: number
   from?: string
   to?: string
   distanceKm?: number
@@ -24,6 +25,7 @@ export interface Vehicle {
   passengers?: number
   altitudeM?: number
   motion?: VehicleMotionLeg
+  positionAt?: string
   updatedAt: string
 }
 

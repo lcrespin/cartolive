@@ -32,10 +32,6 @@ export function trainDisplayState(
   return { lon: v.lon, lat: v.lat, heading: v.heading ?? 0 }
 }
 
-export function trainsNeedMotionAnimation(vehicles: Vehicle[]): boolean {
-  return vehicles.some((v) => v.type === 'train' && v.motion != null)
-}
-
 function haversineKm(lon1: number, lat1: number, lon2: number, lat2: number): number {
   const R = 6371
   const φ1 = (lat1 * Math.PI) / 180
