@@ -7,12 +7,12 @@ const RASTER_SIZE = 64
 const PLANE_PATH =
   'M16 1 C16.8 1 17.4 1.6 17.6 2.5 L19 11 L28.5 17 C29.3 17.5 29.8 18.3 29.8 19.2 L29.8 20.8 C29.8 21.4 29.3 21.7 28.7 21.5 L18.5 18.3 L17.6 24.5 L21 27.3 C21.5 27.7 21.7 28.2 21.7 28.8 L21.7 29.6 C21.7 30 21.3 30.3 20.9 30.1 L16 28.2 L11.1 30.1 C10.7 30.3 10.3 30 10.3 29.6 L10.3 28.8 C10.3 28.2 10.5 27.7 11 27.3 L14.4 24.5 L13.5 18.3 L3.3 21.5 C2.7 21.7 2.2 21.4 2.2 20.8 L2.2 19.2 C2.2 18.3 2.7 17.5 3.5 17 L13 11 L14.4 2.5 C14.6 1.6 15.2 1 16 1 Z'
 
-const TRAIN_INNER = `
-  <rect x="10.5" y="7.5" width="5" height="7" rx="1" fill="${MAP_BG}"/>
-  <rect x="16.5" y="7.5" width="5" height="7" rx="1" fill="${MAP_BG}"/>
-  <rect x="9" y="18" width="14" height="2.4" rx="1.2" fill="${MAP_BG}"/>
-  <circle cx="11.5" cy="26" r="1.6" fill="${MAP_BG}"/>
-  <circle cx="20.5" cy="26" r="1.6" fill="${MAP_BG}"/>
+/** Top-down train, nose pointing up (north) so icon-rotate aims it at the next stop. */
+const TRAIN_PATHS = `
+  <path d="M16 1 C19 1 20.5 3.5 20.5 6.5 L20.5 29.5 C20.5 30.3 19.9 31 19 31 L13 31 C12.1 31 11.5 30.3 11.5 29.5 L11.5 6.5 C11.5 3.5 13 1 16 1 Z"/>
+  <path d="M13.3 6.6 C13.6 4.6 14.6 3.5 16 3.5 C17.4 3.5 18.4 4.6 18.7 6.6 Z" fill="${MAP_BG}"/>
+  <rect x="11.5" y="14" width="9" height="1.2" fill="${MAP_BG}"/>
+  <rect x="11.5" y="22.5" width="9" height="1.2" fill="${MAP_BG}"/>
 `
 
 const BOAT_PATHS = `
@@ -82,7 +82,7 @@ async function addRasterIcon(map: maplibregl.Map, id: string, svg: string): Prom
 
 export async function registerVehicleIcons(map: maplibregl.Map): Promise<void> {
   const plane = wrapSvg(`<path d="${PLANE_PATH}"/>`, LAYER_COLORS.plane)
-  const train = wrapSvg(`<rect x="7" y="3" width="18" height="26" rx="5"/>${TRAIN_INNER}`, LAYER_COLORS.train)
+  const train = wrapSvg(TRAIN_PATHS, LAYER_COLORS.train)
   const boat = wrapSvg(BOAT_PATHS, LAYER_COLORS.boat)
   const bus = wrapSvg(`<rect x="6" y="4" width="20" height="24" rx="4"/>${BUS_INNER}`, LAYER_COLORS.bus)
   const metro = wrapSvg(`<rect x="6" y="4" width="20" height="24" rx="4"/>${BUS_INNER}`, LAYER_COLORS.metro)
