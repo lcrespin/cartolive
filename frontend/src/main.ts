@@ -38,6 +38,7 @@ app.innerHTML = `
     <div class="co2-panel" id="co2-panel">
       <div class="co2-label">Cumulative emissions — objects in view</div>
       <div class="co2-value"><span id="co2-total">0</span><span class="unit">t CO₂e / h</span></div>
+      <div class="co2-since"><span id="co2-since">0 kg</span> CO₂e emitted in metropolitan France since you opened the map</div>
     </div>
   </div>
   <div class="layers" id="layers">
@@ -612,10 +613,12 @@ function updateStats(): void {
   const counts: Record<VehicleType, number> = { plane: 0, train: 0, boat: 0, bus: 0, metro: 0 }
   let inViewCount = 0
   let co2Total = 0
+  let co2France = 0
   const bounds = layersReady ? map.getBounds() : null
 
   for (const v of vehicleIndex.values()) {
     counts[v.type]++
+    co2France += co2PerHourKg(v, factors)
     if (!bounds || !activeLayers.has(v.type)) continue
     if (!bounds.contains([v.lon, v.lat])) continue
     inViewCount++
@@ -648,8 +651,31 @@ function updateStats(): void {
       minimumFractionDigits: 0,
     })
   }
+  co2FranceKgPerHour = co2France
   updateCo2PanelVisual(co2Total)
 }
+
+let co2FranceKgPerHour = 0
+let co2EmittedKg = 0
+let co2LastTickMs = Date.now()
+
+/** Integrates the metropolitan-France rate (all tracked objects, any layer) over wall time. */
+function tickCo2Since(): void {
+  const nowMs = Date.now()
+  co2EmittedKg += (co2FranceKgPerHour * (nowMs - co2LastTickMs)) / 3_600_000
+  co2LastTickMs = nowMs
+  const el = document.getElementById('co2-since')
+  if (el) el.textContent = formatEmittedKg(co2EmittedKg)
+}
+
+function formatEmittedKg(kg: number): string {
+  if (kg < 1000) return `${Math.floor(kg).toLocaleString('en-US')} kg`
+  const tons = kg / 1000
+  const digits = tons < 100 ? 2 : tons < 10_000 ? 1 : 0
+  return `${tons.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })} t`
+}
+
+setInterval(tickCo2Since, 200)
 
 let co2PanelAlert = false
 

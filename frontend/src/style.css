@@ -264,6 +264,20 @@ html, body {
   text-shadow: 0 0 28px color-mix(in srgb, var(--warn) calc(var(--co2-intensity) * 35%), transparent);
 }
 
+.co2-since {
+  margin-top: 8px;
+  font-size: 11px;
+  color: var(--text-faint);
+}
+
+.co2-since #co2-since {
+  font-family: 'Space Grotesk', sans-serif;
+  font-size: 15px;
+  font-weight: 600;
+  color: color-mix(in srgb, var(--warn) calc(var(--co2-intensity) * 100%), var(--text));
+  font-variant-numeric: tabular-nums;
+}
+
 .co2-value .unit {
   font-size: 14px;
   color: color-mix(in srgb, var(--warn) calc(var(--co2-intensity) * 40%), var(--text-dim));
