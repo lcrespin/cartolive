@@ -6,6 +6,43 @@ import { settings } from '../config/settings.js'
 
 const AIS_URL = 'wss://stream.aisstream.io/v0/stream'
 const STALE_MS = 15 * 60_000
+/** France AIS traffic is continuous; 45s of silence means this socket stalled. */
+const SILENCE_MS = 45_000
+const RECONNECT_MS = 5_000
+
+let generation = 0
+let active: WebSocket | null = null
+let silenceTimer: ReturnType<typeof setTimeout> | null = null
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearSilence(): void {
+  if (!silenceTimer) return
+  clearTimeout(silenceTimer)
+  silenceTimer = null
+}
+
+function armSilence(ws: WebSocket, gen: number): void {
+  clearSilence()
+  silenceTimer = setTimeout(() => {
+    if (generation !== gen) return
+    console.warn('[aisstream] no messages — reconnecting')
+    hub.setFeedHealth('aisstream', {
+      ok: false,
+      lastError: 'no messages',
+      vehicleCount: hub.countByType('boat'),
+    })
+    ws.terminate()
+  }, SILENCE_MS)
+}
+
+function scheduleReconnect(apiKey: string, gen: number): void {
+  if (reconnectTimer || generation !== gen) return
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null
+    if (generation !== gen) return
+    startSocket(apiKey)
+  }, RECONNECT_MS)
+}
 
 interface AisEnvelope {
   MessageType?: string
@@ -41,9 +78,17 @@ function parseAisTime(raw: string | undefined): string | undefined {
 }
 
 function startSocket(apiKey: string): void {
+  const gen = ++generation
+  clearSilence()
+  const previous = active
+  active = null
+  previous?.terminate()
+
   const ws = new WebSocket(AIS_URL)
+  active = ws
 
   ws.on('open', () => {
+    if (generation !== gen) return
     ws.send(
       JSON.stringify({
         APIKey: apiKey,
@@ -51,9 +96,9 @@ function startSocket(apiKey: string): void {
         FilterMessageTypes: ['PositionReport'],
       }),
     )
+    armSilence(ws, gen)
     hub.setFeedHealth('aisstream', {
       ok: true,
-      lastSuccessAt: new Date().toISOString(),
       lastError: null,
       vehicleCount: hub.countByType('boat'),
     })
@@ -61,6 +106,8 @@ function startSocket(apiKey: string): void {
   })
 
   ws.on('message', (raw) => {
+    if (generation !== gen) return
+    armSilence(ws, gen)
     try {
       const msg = JSON.parse(raw.toString()) as AisEnvelope
       if (msg.MessageType !== 'PositionReport') return
@@ -100,17 +147,21 @@ function startSocket(apiKey: string): void {
     }
   })
 
-  ws.on('close', () => {
-    console.warn('[aisstream] closed — reconnecting in 5s')
+  ws.on('close', (code) => {
+    if (generation !== gen) return
+    if (active === ws) active = null
+    clearSilence()
+    console.warn(`[aisstream] closed (${code}) — reconnecting in 5s`)
     hub.setFeedHealth('aisstream', {
       ok: false,
       lastError: 'disconnected',
       vehicleCount: hub.countByType('boat'),
     })
-    setTimeout(() => startSocket(apiKey), 5000)
+    scheduleReconnect(apiKey, gen)
   })
 
   ws.on('error', (err) => {
+    if (generation !== gen) return
     console.error('[aisstream]', err.message)
     hub.setFeedHealth('aisstream', {
       ok: false,
@@ -132,5 +183,13 @@ export function startAisStream(): void {
     return
   }
   startSocket(apiKey)
-  setInterval(() => hub.removeStale('boat', STALE_MS), 60_000)
+  setInterval(() => {
+    hub.removeStale('boat', STALE_MS)
+    const feed = hub.health().find((f) => f.name === 'aisstream')
+    hub.setFeedHealth('aisstream', {
+      ok: feed?.ok ?? false,
+      lastError: feed?.lastError ?? null,
+      vehicleCount: hub.countByType('boat'),
+    })
+  }, 60_000)
 }
