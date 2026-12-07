@@ -88,7 +88,14 @@ export interface RoadCollection {
   features: Array<{
     type: 'Feature'
     geometry: { type: 'LineString'; coordinates: [number, number][] }
-    properties: { status: RoadStatus; speedKmh?: number; label?: string; statusDetail?: string }
+    properties: {
+      status: RoadStatus
+      speedKmh?: number
+      flowVehH?: number
+      lengthKm?: number
+      label?: string
+      statusDetail?: string
+    }
   }>
   updatedAt: string
   source: string

@@ -45,6 +45,26 @@ function defaultSpeed(type: VehicleType): number {
   }
 }
 
+/**
+ * SDES "Bilan annuel des transports en 2024": 607.9 bn vehicle·km on metropolitan roads,
+ * road transport = 94 % of the sector's 124.9 Mt CO₂e.
+ */
+const ROAD_VEH_KM_PER_YEAR = 607.9e9
+const ROAD_CO2_KG_PER_YEAR = 0.94 * 124.9e9
+export const ROAD_G_PER_VEH_KM = (ROAD_CO2_KG_PER_YEAR * 1000) / ROAD_VEH_KM_PER_YEAR
+/** Share of national road traffic seen by the Bison Futé DIR sensors (measured ≈ 3.1 M of ~69 M veh·km/h). */
+const ROAD_MEASURED_SHARE = 0.045
+
+export function roadSectionCo2KgPerHour(flowVehH: number | undefined, lengthKm: number | undefined): number {
+  if (flowVehH == null || lengthKm == null) return 0
+  return (flowVehH * lengthKm * ROAD_G_PER_VEH_KM) / 1000
+}
+
+/** Flat yearly average for roads without live sensors. */
+export function roadUnmeasuredCo2KgPerHour(): number {
+  return (ROAD_CO2_KG_PER_YEAR / 8760) * (1 - ROAD_MEASURED_SHARE)
+}
+
 /** 0–1 visual weight for the live viewport CO₂ panel (log-scaled kg CO₂e/h). */
 export function co2ViewportIntensity(kgPerHour: number): number {
   if (!Number.isFinite(kgPerHour) || kgPerHour <= 0) return 0

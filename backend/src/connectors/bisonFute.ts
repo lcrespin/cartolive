@@ -13,10 +13,16 @@ export interface RoadFeature {
   properties: {
     status: RoadStatus
     speedKmh?: number
+    /** Vehicles per hour over the latest measurement period */
+    flowVehH?: number
+    /** Chord length of the measured section; point-only stations count as 1 km */
+    lengthKm: number
     label?: string
     statusDetail: string
   }
 }
+
+const POINT_SECTION_KM = 1
 
 export interface RoadCollection {
   type: 'FeatureCollection'
@@ -182,15 +188,22 @@ async function loadSites(): Promise<SiteRef[]> {
   return sites
 }
 
-function parseQtvSpeeds(xml: string): Map<string, number> {
-  const speeds = new Map<string, number>()
+function parseQtvMeasurements(xml: string): Map<string, { speed: number; flow?: number }> {
+  const out = new Map<string, { speed: number; flow?: number }>()
   const blocks = xml.split(/<siteMeasurements>/i).slice(1)
   for (const block of blocks) {
     const id = block.match(/measurementSiteReference[^>]*\sid="([^"]+)"/i)?.[1]
     const speed = Number(block.match(/<speed>([^<]+)<\/speed>/i)?.[1])
-    if (id && Number.isFinite(speed)) speeds.set(id, speed)
+    const flow = Number(block.match(/<vehicleFlowRate>([^<]+)<\/vehicleFlowRate>/i)?.[1])
+    if (id && Number.isFinite(speed)) out.set(id, { speed, flow: Number.isFinite(flow) ? flow : undefined })
   }
-  return speeds
+  return out
+}
+
+function chordKm(a: [number, number], b: [number, number]): number {
+  const dx = (b[0] - a[0]) * 111.32 * Math.cos((((a[1] + b[1]) / 2) * Math.PI) / 180)
+  const dy = (b[1] - a[1]) * 111.32
+  return Math.hypot(dx, dy)
 }
 
 function filterRoadFeatures(features: RoadFeature[]): RoadFeature[] {
@@ -208,19 +221,22 @@ async function poll(): Promise<void> {
     })
     if (!res.ok) throw new Error(`QTV ${res.status}`)
     const xml = await res.text()
-    const speeds = parseQtvSpeeds(xml)
+    const measurements = parseQtvMeasurements(xml)
     const byId = new Map(refs.map((s) => [s.id, s]))
     const features: RoadFeature[] = []
-    for (const [id, speed] of speeds) {
+    for (const [id, { speed, flow }] of measurements) {
       const site = byId.get(id)
       if (!site) continue
       const status = statusFromSpeed(speed)
+      const km = chordKm(site.start, site.end)
       features.push({
         type: 'Feature',
         geometry: { type: 'LineString', coordinates: [site.start, site.end] },
         properties: {
           status,
           speedKmh: speed,
+          flowVehH: flow,
+          lengthKm: km >= 0.05 ? km : POINT_SECTION_KM,
           label: site.axis,
           statusDetail: statusDetail(speed, status),
         },

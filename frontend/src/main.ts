@@ -3,8 +3,15 @@ import maplibregl from 'maplibre-gl'
 import 'maplibre-gl/dist/maplibre-gl.css'
 import { connectVehiclesWs, fetchCo2Factors, fetchRoadTraffic, fetchTleGroup } from './api'
 import { applyVehicleColorTokens } from './colors'
-import { co2PerHourKg, co2TripPerPassengerKg, co2ViewportIntensity } from './co2'
-import { initFranceZone, inFranceZone, nearFranceZone } from './franceZone'
+import {
+  co2PerHourKg,
+  co2TripPerPassengerKg,
+  co2ViewportIntensity,
+  ROAD_G_PER_VEH_KM,
+  roadSectionCo2KgPerHour,
+  roadUnmeasuredCo2KgPerHour,
+} from './co2'
+import { franceZoneShareInView, initFranceZone, inFranceZone, nearFranceZone } from './franceZone'
 import { buildSatrecs, propagateAllAsync, selectSatrecsAsync, type CachedSatrec } from './satellites'
 import { registerVehicleIcons, SATELLITE_ICON_IMAGE, VEHICLE_ICON_IMAGE } from './vehicleIcons'
 import { trainDisplayState, trainInFrance, trainPopupSpeedKmh } from './trainMotion'
@@ -35,10 +42,19 @@ app.innerHTML = `
       <div class="brand-mark">breathe<span>.</span>live</div>
       <div class="brand-tag">live traffic &amp; carbon footprint</div>
     </div>
-    <div class="co2-panel" id="co2-panel">
-      <div class="co2-label">Cumulative emissions — objects in view</div>
-      <div class="co2-value"><span id="co2-total">0</span><span class="unit">t CO₂e / h</span></div>
-      <div class="co2-since"><span id="co2-since">0 kg</span> CO₂e emitted in metropolitan France since you opened the map</div>
+    <div class="co2-stack">
+      <div class="co2-panel" id="co2-panel">
+        <div class="co2-label">Cumulative emissions — objects in view</div>
+        <div class="co2-value"><span id="co2-total" class="co2-number">0</span><span class="unit">t CO₂e / h</span></div>
+        <button type="button" class="co2-toggle" data-breakdown="co2-view-breakdown" aria-expanded="true">Breakdown</button>
+        <ul class="co2-breakdown" id="co2-view-breakdown"></ul>
+      </div>
+      <div class="co2-panel co2-panel--france" id="co2-france-panel">
+        <div class="co2-label">Emitted in metropolitan France since you opened the map</div>
+        <div class="co2-value"><span id="co2-since" class="co2-number">0 kg</span><span class="unit">CO₂e</span></div>
+        <button type="button" class="co2-toggle" data-breakdown="co2-france-breakdown" aria-expanded="true">Breakdown</button>
+        <ul class="co2-breakdown" id="co2-france-breakdown"></ul>
+      </div>
     </div>
   </div>
   <div class="layers" id="layers">
@@ -142,6 +158,7 @@ let satellitesOn = true
 const satGroups = new Set<SatelliteGroup>(SATELLITE_GROUPS)
 let roadOn = true
 let roadSegmentCount = 0
+let roadSections: Array<{ lon: number; lat: number; kgPerHour: number }> = []
 let popup: maplibregl.Popup | null = null
 let layersReady = false
 let factorSource = 'Base Empreinte® ADEME via Impact CO2'
@@ -376,10 +393,25 @@ function roadStatusLabel(status: RoadStatus): string {
 function buildRoadPopup(props: {
   status?: RoadStatus
   speedKmh?: number
+  flowVehH?: number
+  lengthKm?: number
   label?: string
   statusDetail?: string
 }): string {
   const status = (props.status ?? 'heavy') as RoadStatus
+  const kgPerHour = roadSectionCo2KgPerHour(props.flowVehH, props.lengthKm)
+  const flowRow =
+    props.flowVehH != null
+      ? `<div class="pop-row"><span class="k">Flow</span><span class="v">${Math.round(props.flowVehH).toLocaleString('en-US')} vehicles / h</span></div>`
+      : ''
+  const co2Block =
+    props.flowVehH != null
+      ? `<div class="pop-co2-top">
+            <span class="pop-co2-label">CO₂ on this section</span>
+            <span class="pop-co2-value">${Math.round(kgPerHour).toLocaleString('en-US')} kg / h</span>
+          </div>
+          <div class="pop-co2-compare">Flow × ${(props.lengthKm ?? 0).toFixed(1)} km × ${Math.round(ROAD_G_PER_VEH_KM)} gCO₂e / vehicle·km (French fleet average, SDES 2024).</div>`
+      : ''
   const detail =
     props.statusDetail ??
     (props.speedKmh != null
@@ -395,7 +427,9 @@ function buildRoadPopup(props: {
       <div class="pop-body">
         <div class="pop-row"><span class="k">Color band</span><span class="v">${roadStatusLabel(status)}</span></div>
         <div class="pop-row"><span class="k">Detail</span><span class="v">${escapeHtml(detail)}</span></div>
+        ${flowRow}
         <div class="pop-co2">
+          ${co2Block}
           <div class="pop-co2-compare">Segment geometry is a straight chord between counting stations, not the exact carriageway.</div>
         </div>
       </div>
@@ -612,18 +646,35 @@ function updateSourceNote(): void {
 function updateStats(): void {
   const counts: Record<VehicleType, number> = { plane: 0, train: 0, boat: 0, bus: 0, metro: 0 }
   let inViewCount = 0
-  let co2Total = 0
-  let co2France = 0
+  const inView = emptyCo2()
+  const france = emptyCo2()
   const bounds = layersReady ? map.getBounds() : null
 
   for (const v of vehicleIndex.values()) {
     counts[v.type]++
-    co2France += co2PerHourKg(v, factors)
+    const kg = co2PerHourKg(v, factors)
+    france[v.type] += kg
     if (!bounds || !activeLayers.has(v.type)) continue
     if (!bounds.contains([v.lon, v.lat])) continue
     inViewCount++
-    co2Total += co2PerHourKg(v, factors)
+    inView[v.type] += kg
   }
+
+  france.roadEstimated = roadUnmeasuredCo2KgPerHour()
+  for (const r of roadSections) {
+    france.roadMeasured += r.kgPerHour
+    if (roadOn && bounds?.contains([r.lon, r.lat])) inView.roadMeasured += r.kgPerHour
+  }
+  if (roadOn && bounds) {
+    const sw = bounds.getSouthWest()
+    const ne = bounds.getNorthEast()
+    inView.roadEstimated =
+      france.roadEstimated * franceZoneShareInView(sw.lng, sw.lat, ne.lng, ne.lat)
+  }
+  const co2Total = sumCo2(inView)
+  inViewRateByCat = inView
+  franceRateByCat = france
+  renderBreakdown('co2-view-breakdown', inView, (kg) => `${formatEmittedKg(kg)} / h`)
 
   for (const type of ALL_TYPES) {
     const el = document.getElementById(`count-${type}`)
@@ -651,22 +702,80 @@ function updateStats(): void {
       minimumFractionDigits: 0,
     })
   }
-  co2FranceKgPerHour = co2France
   updateCo2PanelVisual(co2Total)
 }
 
-let co2FranceKgPerHour = 0
-let co2EmittedKg = 0
+type Co2Category = VehicleType | 'roadMeasured' | 'roadEstimated'
+
+const CO2_CATEGORIES: Co2Category[] = ['plane', 'train', 'bus', 'metro', 'boat', 'roadMeasured', 'roadEstimated']
+
+function co2CategoryLabel(c: Co2Category): string {
+  if (c === 'roadMeasured') return 'Roads (live sensors)'
+  if (c === 'roadEstimated') return 'Other roads (national estimate)'
+  return layerTitle(c)
+}
+
+function co2CategoryColor(c: Co2Category): string {
+  if (c === 'roadMeasured') return 'var(--road)'
+  if (c === 'roadEstimated') return 'var(--text-faint)'
+  return LAYER_COLORS[c]
+}
+
+function emptyCo2(): Record<Co2Category, number> {
+  return { plane: 0, train: 0, bus: 0, metro: 0, boat: 0, roadMeasured: 0, roadEstimated: 0 }
+}
+
+function sumCo2(values: Record<Co2Category, number>): number {
+  return CO2_CATEGORIES.reduce((acc, c) => acc + values[c], 0)
+}
+
+let inViewRateByCat = emptyCo2()
+let franceRateByCat = emptyCo2()
+const emittedByCat = emptyCo2()
 let co2LastTickMs = Date.now()
 
-/** Integrates the metropolitan-France rate (all tracked objects, any layer) over wall time. */
+function renderBreakdown(listId: string, values: Record<Co2Category, number>, format: (kg: number) => string): void {
+  const list = document.getElementById(listId)
+  if (!list || list.hidden) return
+  const total = sumCo2(values)
+  list.innerHTML = CO2_CATEGORIES.filter((c) => values[c] > 0)
+    .sort((a, b) => values[b] - values[a])
+    .map((c) => {
+      const pct = total > 0 ? (values[c] / total) * 100 : 0
+      return `<li>
+        <span class="co2-bd-dot" style="background: ${co2CategoryColor(c)}"></span>
+        <span class="co2-bd-label">${co2CategoryLabel(c)}</span>
+        <span class="co2-bd-value">${format(values[c])}</span>
+        <span class="co2-bd-pct">${pct < 1 ? '<1' : Math.round(pct)}%</span>
+      </li>`
+    })
+    .join('') || '<li class="co2-bd-empty">Nothing emitting yet</li>'
+}
+
+/** Integrates each metropolitan-France rate (all tracked objects, any layer) over wall time. */
 function tickCo2Since(): void {
   const nowMs = Date.now()
-  co2EmittedKg += (co2FranceKgPerHour * (nowMs - co2LastTickMs)) / 3_600_000
+  const hours = (nowMs - co2LastTickMs) / 3_600_000
+  for (const c of CO2_CATEGORIES) emittedByCat[c] += franceRateByCat[c] * hours
   co2LastTickMs = nowMs
   const el = document.getElementById('co2-since')
-  if (el) el.textContent = formatEmittedKg(co2EmittedKg)
+  if (el) el.textContent = formatEmittedKg(sumCo2(emittedByCat))
+  renderBreakdown('co2-france-breakdown', emittedByCat, formatEmittedKg)
 }
+
+document.querySelectorAll<HTMLButtonElement>('.co2-toggle').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const list = document.getElementById(btn.dataset.breakdown ?? '')
+    if (!list) return
+    list.hidden = !list.hidden
+    btn.setAttribute('aria-expanded', String(!list.hidden))
+    if (list.id === 'co2-view-breakdown') {
+      renderBreakdown(list.id, inViewRateByCat, (kg) => `${formatEmittedKg(kg)} / h`)
+    } else {
+      renderBreakdown(list.id, emittedByCat, formatEmittedKg)
+    }
+  })
+})
 
 function formatEmittedKg(kg: number): string {
   if (kg < 1000) return `${Math.floor(kg).toLocaleString('en-US')} kg`
@@ -791,6 +900,15 @@ async function loadRoads(): Promise<void> {
       return inFranceZone(mid[0], mid[1])
     })
     roadSegmentCount = features.length
+    roadSections = features.map((f) => {
+      const c = f.geometry.coordinates
+      return {
+        lon: (c[0][0] + c[c.length - 1][0]) / 2,
+        lat: (c[0][1] + c[c.length - 1][1]) / 2,
+        kgPerHour: roadSectionCo2KgPerHour(f.properties.flowVehH, f.properties.lengthKm),
+      }
+    })
+    scheduleStats()
     const src = map.getSource('road') as maplibregl.GeoJSONSource | undefined
     src?.setData({
       type: 'FeatureCollection',
@@ -892,6 +1010,8 @@ function addRoadMapLayers(): void {
     const p = e.features?.[0]?.properties as {
       status?: RoadStatus
       speedKmh?: number
+      flowVehH?: number
+      lengthKm?: number
       label?: string
       statusDetail?: string
     }
@@ -970,7 +1090,7 @@ async function initMapLayers(): Promise<void> {
     scheduleStats()
     updateSourceNote()
     requestAnimationFrame(() => void syncSatrecs())
-    if (roadOn) void loadRoads()
+    void loadRoads()
   })
 }
 
@@ -995,7 +1115,6 @@ document.querySelectorAll('.layer-btn').forEach((btn) => {
       roadOn = !roadOn
       btn.classList.toggle('active', roadOn)
       setRoadVisibility(roadOn)
-      if (roadOn) void loadRoads()
       updateSourceNote()
       scheduleStats()
       return
@@ -1065,7 +1184,7 @@ map.on('moveend', onMapViewChange)
 map.on('zoomend', onMapViewChange)
 resetSatTickInterval()
 setInterval(() => {
-  if (roadOn) void loadRoads()
+  void loadRoads()
 }, 6 * 60_000)
 function refreshTleCache(): void {
   tleCache.clear()

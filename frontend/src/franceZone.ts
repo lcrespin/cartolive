@@ -85,6 +85,28 @@ export function nearFranceZone(lon: number, lat: number, marginDeg: number): boo
   )
 }
 
+/** Share of the metropolitan-France bbox currently on screen, 0–1. */
+export function franceZoneShareInView(
+  minLon: number,
+  minLat: number,
+  maxLon: number,
+  maxLat: number,
+): number {
+  if (!ready) return 0
+  const west = Math.max(bounds.minLon, minLon)
+  const east = Math.min(bounds.maxLon, maxLon)
+  const south = Math.max(bounds.minLat, minLat)
+  const north = Math.min(bounds.maxLat, maxLat)
+  if (east <= west || north <= south) return 0
+  const viewMid = ((south + north) / 2) * Math.PI / 180
+  const franceMid = ((bounds.minLat + bounds.maxLat) / 2) * Math.PI / 180
+  const viewArea = (east - west) * Math.cos(viewMid) * (north - south)
+  const franceArea =
+    (bounds.maxLon - bounds.minLon) * Math.cos(franceMid) * (bounds.maxLat - bounds.minLat)
+  if (franceArea <= 0) return 0
+  return Math.min(1, viewArea / franceArea)
+}
+
 export function inFranceZone(lon: number, lat: number): boolean {
   if (!ready || parts.length === 0) return false
   if (!Number.isFinite(lon) || !Number.isFinite(lat)) return false
